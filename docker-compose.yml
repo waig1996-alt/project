@@ -1,0 +1,231 @@
+services:
+  # ===== TaskFlow Application =====
+  taskflow-db:
+    image: postgres:15-alpine
+    container_name: taskflow-db
+    environment:
+      POSTGRES_USER: taskflow
+      POSTGRES_PASSWORD: taskflow_secret
+      POSTGRES_DB: taskflow
+    volumes:
+      - taskflow-db-data:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql
+    networks:
+      - app-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U taskflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  taskflow-app:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: taskflow-app
+    volumes:
+      - gitlab-data:/var/opt/gitlab:ro
+    environment:
+      DB_HOST: taskflow-db
+      DB_PORT: "5432"
+      DB_USER: taskflow
+      DB_PASSWORD: taskflow_secret
+      DB_NAME: taskflow
+      PORT: "3000"
+    ports:
+      - "3000:3000"
+    depends_on:
+      taskflow-db:
+        condition: service_healthy
+    networks:
+      - app-network
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3000/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  # ===== GitLab CE =====
+  gitlab:
+    image: gitlab/gitlab-ce:16.8.0-ce.0
+    container_name: gitlab
+    hostname: gitlab.local
+    environment:
+      GITLAB_OMNIBUS_CONFIG: |
+        external_url 'http://gitlab.local:8929'
+        gitlab_rails['gitlab_shell_ssh_port'] = 8222
+    ports:
+      - "8929:8929"
+      - "8222:22"
+    volumes:
+      - gitlab-config:/etc/gitlab
+      - gitlab-logs:/var/log/gitlab
+      - gitlab-data:/var/opt/gitlab
+      - ./gitlab_pwd.rb:/tmp/gitlab_pwd.rb:ro
+      - ./gitlab_wait_init.sh:/tmp/gitlab_wait_init.sh:ro
+    entrypoint: ["/bin/bash", "-c", "nohup bash /tmp/gitlab_wait_init.sh > /tmp/init_log.txt 2>&1 & exec /assets/wrapper"]
+    networks:
+      - app-network
+    shm_size: "256m"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8929/users/sign_in || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 120s
+
+  gitlab-init:
+    image: gitlab/gitlab-ce:16.8.0-ce.0
+    container_name: gitlab-init
+    restart: "no"
+    volumes:
+      - ./gitlab_pwd.rb:/tmp/gitlab_pwd.rb:ro
+      - gitlab-config:/etc/gitlab
+      - gitlab-logs:/var/log/gitlab
+      - gitlab-data:/var/opt/gitlab
+    entrypoint:
+      - sh
+      - -c
+      - |
+        echo "Waiting for GitLab..."
+        until gitlab-rails runner /tmp/gitlab_pwd.rb 2>/dev/null; do
+          sleep 5
+        done
+        echo "GitLab init complete"
+    depends_on:
+      gitlab:
+        condition: service_healthy
+    networks:
+      - app-network
+
+  gitlab-runner:
+    image: gitlab/gitlab-runner:alpine-v16.8.0
+    container_name: gitlab-runner
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - gitlab-runner-config:/etc/gitlab-runner
+      - gitlab-data:/var/opt/gitlab:ro
+      - ./runner_entrypoint.sh:/entrypoint.sh:ro
+    entrypoint: ["sh", "/entrypoint.sh"]
+    depends_on:
+      - gitlab
+    networks:
+      - app-network
+
+  # ===== DefectDojo =====
+  defectdojo-db:
+    image: postgres:15-alpine
+    container_name: defectdojo-db
+    environment:
+      POSTGRES_USER: defectdojo
+      POSTGRES_PASSWORD: defectdojo_secret
+      POSTGRES_DB: defectdojo
+    volumes:
+      - defectdojo-db-data:/var/lib/postgresql/data
+    networks:
+      - app-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U defectdojo"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  defectdojo-init:
+    image: defectdojo/defectdojo-django:2.27.0
+    container_name: defectdojo-init
+    environment:
+      DJANGO_ADMIN_USER: admin
+      DD_ADMIN_PASSWORD: password123
+      DD_SECRET_KEY: "hZ4D1HnAJ2sU5eYvP9tW3bR6fG8kM0qL"
+      DD_CREDENTIAL_AES_256_KEY: "hZ4D1HnAJ2sU5eYvP9tW3bR6fG8kM0qL"
+      DD_DATABASE_ENGINE: django.db.backends.postgresql
+      DD_DATABASE_HOST: defectdojo-db
+      DD_DATABASE_PORT: "5432"
+      DD_DATABASE_NAME: defectdojo
+      DD_DATABASE_USER: defectdojo
+      DD_DATABASE_PASSWORD: defectdojo_secret
+    user: root
+    entrypoint:
+      - sh
+      - -c
+      - |
+        python3 manage.py migrate --noinput
+        python3 -c "
+        import os
+        os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'dojo.settings.settings')
+        import django
+        django.setup()
+        from django.contrib.auth.models import User
+        username = os.environ.get('DJANGO_ADMIN_USER', 'admin')
+        password = os.environ.get('DD_ADMIN_PASSWORD', 'password123')
+        if not User.objects.filter(username=username).exists():
+            User.objects.create_superuser(username, 'admin@defectdojo.local', password)
+            print(f'Superuser {username!r} created')
+        else:
+            print(f'Superuser {username!r} already exists')
+        "
+        mkdir -p /app/static
+        chown -R defectdojo:root /app/static
+        python3 manage.py collectstatic --noinput
+        echo "DefectDojo initialization complete"
+    volumes:
+      - defectdojo-static:/app/static
+    depends_on:
+      defectdojo-db:
+        condition: service_healthy
+    networks:
+      - app-network
+
+  defectdojo:
+    image: defectdojo/defectdojo-django:2.27.0
+    container_name: defectdojo
+    environment:
+      DJANGO_ADMIN_USER: admin
+      DD_ADMIN_PASSWORD: password123
+      DD_SECRET_KEY: "hZ4D1HnAJ2sU5eYvP9tW3bR6fG8kM0qL"
+      DD_CREDENTIAL_AES_256_KEY: "hZ4D1HnAJ2sU5eYvP9tW3bR6fG8kM0qL"
+      DD_DATABASE_ENGINE: django.db.backends.postgresql
+      DD_DATABASE_HOST: defectdojo-db
+      DD_DATABASE_PORT: "5432"
+      DD_DATABASE_NAME: defectdojo
+      DD_DATABASE_USER: defectdojo
+      DD_DATABASE_PASSWORD: defectdojo_secret
+      DD_CELERY_BROKER_URL: "memory://localhost/"
+      DJANGO_ALLOWED_HOSTS: "*"
+    ports:
+      - "8081:8081"
+    volumes:
+      - defectdojo-static:/app/static
+    entrypoint:
+      - sh
+      - -c
+      - |
+        umask 0002
+        python3 manage.py check
+        exec uwsgi \
+          --http 0.0.0.0:8081 \
+          --protocol uwsgi \
+          --enable-threads \
+          --processes 2 \
+          --threads 2 \
+          --wsgi dojo.wsgi:application \
+          --static-map /static=/app/static \
+          --logformat '[pid: %(pid)|app: -|req: -/-] %(addr) (%(dd_user)) {%(vars) vars in %(pktsize) bytes} [%(ctime)] %(method) %(uri) => generated %(rsize) bytes in %(msecs) msecs (%(proto) %(status)) %(headers) headers in %(hsize) bytes (%(switches) switches on core %(core))'
+    depends_on:
+      defectdojo-init:
+        condition: service_completed_successfully
+    networks:
+      - app-network
+
+networks:
+  app-network:
+    driver: bridge
+
+volumes:
+  taskflow-db-data:
+  gitlab-config:
+  gitlab-logs:
+  gitlab-data:
+  gitlab-runner-config:
+  defectdojo-db-data:
+  defectdojo-static:

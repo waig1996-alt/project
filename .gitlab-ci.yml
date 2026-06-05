@@ -1,0 +1,186 @@
+stages:
+  - test
+  - build
+  - deploy
+  - security
+
+variables:
+  DOCKER_HOST: tcp://docker:2375
+  DOCKER_DRIVER: overlay2
+  APP_IMAGE: $CI_REGISTRY_IMAGE/taskflow-app:$CI_COMMIT_SHORT_SHA
+  DEFECTDOJO_URL: http://defectdojo:8080
+  DEFECTDOJO_API_KEY: $DEFECTDOJO_API_KEY
+
+# =============================================
+# Стадия: test — SAST, SCA, Secrets Scanning
+# =============================================
+
+semgrep-sast:
+  stage: test
+  image: semgrep/semgrep:1.59.0
+  script:
+    - semgrep ci --config=p/owasp-top-ten --config=p/secrets --json --output=semgrep-results.json
+    - semgrep ci --config=p/owasp-top-ten --sarif --output=semgrep-results.sarif
+  artifacts:
+    when: always
+    reports:
+      sast: semgrep-results.sarif
+    paths:
+      - semgrep-results.json
+      - semgrep-results.sarif
+  allow_failure: false
+
+trivy-sca:
+  stage: test
+  image: aquasec/trivy:0.48.0
+  script:
+    - trivy fs --severity CRITICAL,HIGH --exit-code 1 --format json --output trivy-results.json .
+    - trivy fs --severity CRITICAL,HIGH,MEDIUM --format sarif --output trivy-results.sarif .
+  artifacts:
+    when: always
+    paths:
+      - trivy-results.json
+      - trivy-results.sarif
+  allow_failure: false
+
+gitleaks-secrets:
+  stage: test
+  image: zricethezav/gitleaks:v8.18.0
+  script:
+    - gitleaks detect --source . --verbose --redact --report-format json --report-path gitleaks-results.json
+  artifacts:
+    when: always
+    paths:
+      - gitleaks-results.json
+  allow_failure: false
+
+# =============================================
+# Стадия: build — сборка Docker-образа
+# =============================================
+
+docker-build:
+  stage: build
+  image: docker:24-dind
+  services:
+    - docker:24-dind
+  before_script:
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+  script:
+    - docker build -t $APP_IMAGE -f ./backend/Dockerfile ./backend
+    - docker push $APP_IMAGE
+  needs:
+    - semgrep-sast
+    - trivy-sca
+    - gitleaks-secrets
+
+# =============================================
+# Стадия: deploy — развёртывание на staging
+# =============================================
+
+docker-deploy:
+  stage: deploy
+  image: docker:24-dind
+  services:
+    - docker:24-dind
+  script:
+    - docker stop taskflow-app || true
+    - docker rm taskflow-app || true
+    - docker pull $APP_IMAGE
+    - docker run -d --name taskflow-app --network app-network -p 3000:3000 -e DB_HOST=taskflow-db -e DB_PORT=5432 -e DB_USER=taskflow -e DB_PASSWORD=taskflow_secret -e DB_NAME=taskflow $APP_IMAGE
+    - sleep 15
+    - wget -qO- http://taskflow-app:3000/api/health || (echo "Healthcheck failed"; exit 1)
+  needs:
+    - docker-build
+
+# =============================================
+# Стадия: security — DAST-сканирование
+# =============================================
+
+zap-baseline:
+  stage: security
+  image: owasp/zap2docker-stable:2.14.0
+  script:
+    - zap-baseline.py -t http://taskflow-app:3000 -J zap-baseline-report.json -r zap-baseline-report.html -m 15
+  artifacts:
+    when: always
+    paths:
+      - zap-baseline-report.json
+      - zap-baseline-report.html
+  needs:
+    - docker-deploy
+  allow_failure: true
+
+zap-full-scan:
+  stage: security
+  image: owasp/zap2docker-stable:2.14.0
+  script:
+    - zap-full-scan.py -t http://taskflow-app:3000 -J zap-full-report.json -r zap-full-report.html -m 60
+  artifacts:
+    when: always
+    paths:
+      - zap-full-report.json
+      - zap-full-report.html
+  needs:
+    - docker-deploy
+  allow_failure: true
+
+# =============================================
+# Пост-стадия: импорт результатов в DefectDojo
+# =============================================
+
+defectdojo-import:
+  stage: .post
+  image: curlimages/curl:8.2.0
+  script:
+    - >
+      if [ -f semgrep-results.json ]; then
+        curl -X POST "${DEFECTDOJO_URL}/api/v2/import-scan/"
+        -H "Authorization: Token ${DEFECTDOJO_API_KEY}"
+        -F "scan_type=Semgrep JSON Report"
+        -F "file=@semgrep-results.json"
+        -F "active=true" -F "verified=true"
+        -F "engagement=1" -F "product_name=TaskFlow"
+        -F "scan_date=$(date +%Y-%m-%d)";
+      fi
+    - >
+      if [ -f trivy-results.json ]; then
+        curl -X POST "${DEFECTDOJO_URL}/api/v2/import-scan/"
+        -H "Authorization: Token ${DEFECTDOJO_API_KEY}"
+        -F "scan_type=Trivy Scan"
+        -F "file=@trivy-results.json"
+        -F "active=true" -F "verified=true"
+        -F "engagement=1" -F "product_name=TaskFlow"
+        -F "scan_date=$(date +%Y-%m-%d)";
+      fi
+    - >
+      if [ -f gitleaks-results.json ]; then
+        curl -X POST "${DEFECTDOJO_URL}/api/v2/import-scan/"
+        -H "Authorization: Token ${DEFECTDOJO_API_KEY}"
+        -F "scan_type=Gitleaks Scan"
+        -F "file=@gitleaks-results.json"
+        -F "active=true" -F "verified=true"
+        -F "engagement=1" -F "product_name=TaskFlow"
+        -F "scan_date=$(date +%Y-%m-%d)";
+      fi
+    - >
+      if [ -f zap-full-report.json ]; then
+        curl -X POST "${DEFECTDOJO_URL}/api/v2/import-scan/"
+        -H "Authorization: Token ${DEFECTDOJO_API_KEY}"
+        -F "scan_type=ZAP Scan"
+        -F "file=@zap-full-report.json"
+        -F "active=true" -F "verified=true"
+        -F "engagement=1" -F "product_name=TaskFlow"
+        -F "scan_date=$(date +%Y-%m-%d)";
+      fi
+  needs:
+    - job: semgrep-sast
+      artifacts: true
+    - job: trivy-sca
+      artifacts: true
+    - job: gitleaks-secrets
+      artifacts: true
+    - job: zap-full-scan
+      artifacts: true
+    - job: zap-baseline
+      artifacts: true
+  allow_failure: true

@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>TaskFlow Security Dashboard</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: 'Segoe UI', system-ui, sans-serif; background: #0f1923; color: #e0e0e0; min-height: 100vh; }
+.header { background: linear-gradient(135deg, #1a2a3a, #0d7377); padding: 20px 40px; display: flex; align-items: center; gap: 20px; }
+.header h1 { font-size: 24px; color: #fff; }
+.header .subtitle { font-size: 14px; color: #88ccca; }
+.container { max-width: 1200px; margin: 0 auto; padding: 30px; }
+.toolbar { display: flex; gap: 15px; margin-bottom: 30px; flex-wrap: wrap; }
+.btn { padding: 12px 28px; border: none; border-radius: 8px; font-size: 15px; font-weight: 600; cursor: pointer; transition: all 0.2s; }
+.btn-primary { background: #0d7377; color: #fff; }
+.btn-primary:hover { background: #0a5d61; transform: translateY(-1px); }
+.btn-success { background: #2d8a4e; color: #fff; }
+.btn-success:hover { background: #23703e; transform: translateY(-1px); }
+.btn:disabled { opacity: 0.5; cursor: not-allowed; transform: none; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 20px; margin-bottom: 30px; }
+.card { background: #1a2a3a; border-radius: 12px; padding: 24px; border-left: 4px solid #0d7377; }
+.card.total { border-left-color: #5b8cce; }
+.card.critical { border-left-color: #e74c3c; }
+.card.high { border-left-color: #e67e22; }
+.card.medium { border-left-color: #f1c40f; }
+.card .label { font-size: 13px; color: #8899aa; text-transform: uppercase; margin-bottom: 8px; }
+.card .value { font-size: 36px; font-weight: 700; color: #fff; }
+.log { background: #0a1118; border-radius: 8px; padding: 20px; margin-bottom: 20px; max-height: 200px; overflow-y: auto; font-family: 'Consolas', monospace; font-size: 13px; line-height: 1.6; }
+.log .entry { padding: 3px 0; }
+.log .entry.success { color: #2ecc71; }
+.log .entry.error { color: #e74c3c; }
+.log .entry.info { color: #88ccca; }
+.table-wrapper { background: #1a2a3a; border-radius: 12px; overflow: hidden; }
+.table-wrapper h2 { padding: 20px; font-size: 18px; border-bottom: 1px solid #2a3a4a; }
+table { width: 100%; border-collapse: collapse; }
+th, td { padding: 12px 20px; text-align: left; font-size: 14px; }
+th { background: #162330; color: #8899aa; font-weight: 600; }
+td { border-bottom: 1px solid #2a3a4a; }
+.badge { display: inline-block; padding: 3px 10px; border-radius: 4px; font-size: 12px; font-weight: 600; }
+.badge.critical { background: #e74c3c20; color: #e74c3c; border: 1px solid #e74c3c40; }
+.badge.high { background: #e67e2220; color: #e67e22; border: 1px solid #e67e2240; }
+.badge.medium { background: #f1c40f20; color: #f1c40f; border: 1px solid #f1c40f40; }
+.badge.low { background: #2ecc7120; color: #2ecc71; border: 1px solid #2ecc7140; }
+.loader { display: inline-block; width: 16px; height: 16px; border: 2px solid #0d7377; border-top-color: transparent; border-radius: 50%; animation: spin 0.8s linear infinite; margin-right: 8px; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.empty { text-align: center; padding: 60px; color: #667788; }
+.empty i { font-size: 48px; margin-bottom: 15px; display: block; }
+</style>
+</head>
+<body>
+<div class="header">
+  <h1>🛡 TaskFlow Security Dashboard</h1>
+  <span class="subtitle">Автоматизированное тестирование безопасности</span>
+</div>
+<div class="container">
+  <div class="toolbar">
+    <button class="btn btn-primary" onclick="initProject()" id="btn-init">1. Инициализировать проект</button>
+    <button class="btn btn-success" onclick="runScan()" id="btn-scan" disabled>2. Запустить сканирование</button>
+    <span id="status" style="align-self:center;font-size:14px;color:#8899aa;"></span>
+  </div>
+  <div class="cards">
+    <div class="card total"><div class="label">Всего находок</div><div class="value" id="count-total">—</div></div>
+    <div class="card critical"><div class="label">Critical</div><div class="value" id="count-critical">—</div></div>
+    <div class="card high"><div class="label">High</div><div class="value" id="count-high">—</div></div>
+    <div class="card medium"><div class="label">Medium</div><div class="value" id="count-medium">—</div></div>
+  </div>
+  <div class="log" id="log"><div class="entry info">Ожидание действий...</div></div>
+  <div class="table-wrapper">
+    <h2>Результаты сканирования</h2>
+    <table id="findings-table"><thead><tr><th>Название</th><th>Severity</th><th>Инструмент</th><th>CVSS</th><th>CWE</th></tr></thead><tbody></tbody></table>
+    <div class="empty" id="empty-state">🔍 Нажмите "Запустить сканирование" для получения результатов</div>
+  </div>
+</div>
+<script>
+const BASE = '';
+const log = (msg, cls='info') => { const d = document.getElementById('log'); d.innerHTML += '<div class="entry '+cls+'">[' + new Date().toLocaleTimeString() + '] ' + msg + '</div>'; d.scrollTop = d.scrollHeight; };
+const setStatus = (s) => document.getElementById('status').textContent = s;
+const btnInit = document.getElementById('btn-init');
+const btnScan = document.getElementById('btn-scan');
+
+async function call(url, opts={}) {
+  const res = await fetch(url, { headers: { 'Content-Type': 'application/json' }, ...opts });
+  return res.json();
+}
+
+async function initProject() {
+  btnInit.disabled = true; log('Создаю проект в GitLab...', 'info'); setStatus('Инициализация...');
+  try {
+    const r = await call('/api/scan/init', { method: 'POST' });
+    if (r.ok) { log(r.message, 'success'); btnScan.disabled = false; setStatus('Готово'); }
+    else { log('Ошибка: ' + r.error, 'error'); btnInit.disabled = false; setStatus(''); }
+  } catch(e) { log('Ошибка: ' + e.message, 'error'); btnInit.disabled = false; setStatus(''); }
+}
+
+async function runScan() {
+  btnScan.disabled = true; log('Запускаю пайплайн CI/CD...', 'info'); setStatus('Сканирование...');
+  try {
+    const r = await call('/api/scan/trigger', { method: 'POST' });
+    if (r.ok) {
+      log('Пайплайн запущен: ' + r.pipeline_url, 'success');
+      await pollPipeline(r.pipeline_id);
+      await loadFindings();
+    } else { log('Ошибка: ' + r.error, 'error'); btnScan.disabled = false; setStatus(''); }
+  } catch(e) { log('Ошибка: ' + e.message, 'error'); btnScan.disabled = false; setStatus(''); }
+}
+
+async function pollPipeline(id) {
+  for (let i = 0; i < 180; i++) {
+    await new Promise(r => setTimeout(r, 5000));
+    const r = await call('/api/scan/status?pipeline=' + id);
+    if (r.stages) {
+      var line = '';
+      for (let k in r.stages) {
+        var jobs = r.stages[k], statuses = jobs.map(function(j) { return j.status; });
+        var icon = '*';
+        if (statuses.includes('failed')) icon = '*';
+        else if (statuses.every(function(s) { return s === 'success'; })) icon = '*';
+        else if (statuses.some(function(s) { return s === 'running'; })) icon = '+';
+        line += icon + ' ' + k + ': ' + statuses.join(',') + '  ';
+      }
+      log(line, r.status === 'failed' ? 'error' : 'info');
+    } else {
+      log('   ' + r.status, 'info');
+    }
+    if (r.finished) { setStatus(r.status === 'success' ? '* Exam completed' : '* FAILED'); return; }
+  }
+  setStatus('* Timeout (15 min)');
+}
+
+async function loadFindings() {
+  log('Загружаю результаты из DefectDojo...', 'info');
+  const r = await call('/api/scan/findings');
+  document.getElementById('count-total').textContent = r.total || 0;
+  document.getElementById('count-critical').textContent = r.critical || 0;
+  document.getElementById('count-high').textContent = r.high || 0;
+  document.getElementById('count-medium').textContent = r.medium || 0;
+  const tbody = document.querySelector('#findings-table tbody');
+  tbody.innerHTML = '';
+  document.getElementById('empty-state').style.display = r.findings && r.findings.length ? 'none' : 'block';
+  (r.findings || []).forEach(f => {
+    tbody.innerHTML += '<tr><td>' + f.title + '</td><td><span class="badge ' + f.severity + '">' + f.severity + '</span></td><td>' + (f.tool || '—') + '</td><td>' + (f.cvss || '—') + '</td><td>' + (f.cwe || '—') + '</td></tr>';
+  });
+  btnScan.disabled = false; setStatus('Готово');
+}
+
+// Auto-check if project already exists
+(async () => {
+  const r = await call('/api/scan/status');
+  if (r.initialized) { btnScan.disabled = false; btnInit.textContent = '✅ Проект инициализирован'; btnInit.disabled = true; log('Проект уже готов', 'success'); }
+})();
+</script>
+</body>
+</html>
